@@ -1,0 +1,21 @@
+{
+  "name": "splicescript",
+  "version": "0.1.0",
+  "description": "Lexically-scoped macro semisuperset compiler (.sps -> .ts) with zero runtime dependencies",
+  "type": "module",
+  "bin": {
+    "sps": "./bin/sps.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/sps.test.mjs",
+    "conformance": "node bin/sps.mjs run examples/conformance.sps",
+    "expand": "node bin/sps.mjs expand examples/conformance.sps"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "MIT"
+}

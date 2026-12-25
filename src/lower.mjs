@@ -293,7 +293,8 @@ export function stripErasableTypes(tokens) {
       if (tokens[afterIdx]?.kind === "Punct" && tokens[afterIdx].slice === ":") {
         const typeEnd = skipTypeAnnotation(tokens, afterIdx + 1, ["{", "=>"]);
         const stopper = tokens[typeEnd];
-        if (stopper && ((stopper.kind === "Group" && stopper.delim === "{") || stopper.slice === "=>")) {
+        const inTernary = hasPrecedingTernaryQuestion(out);
+        if (stopper && typeEnd > afterIdx + 1 && (stopper.slice === "=>" || (stopper.kind === "Group" && stopper.delim === "{" && !inTernary))) {
           preserveNewlines(tokens.slice(i, typeEnd), out);
           i = typeEnd;
         }
@@ -433,4 +434,16 @@ function isTypeAliasStart(tokens, idx) {
     }
   }
   return tokens[j]?.slice === "=";
+}
+
+function hasPrecedingTernaryQuestion(out) {
+  for (let k = out.length - 1; k >= 0; k--) {
+    const tk = out[k];
+    if (tk.kind === "Newline") continue;
+    if (tk.kind === "Punct" && tk.slice === "?") return true;
+    if (tk.kind === "Punct" && (tk.slice === ";" || tk.slice === "=" || tk.slice === "," || tk.slice === ":" || tk.slice === "=>" || tk.slice === "}")) return false;
+    if (tk.kind === "Group" && tk.delim === "{") return false;
+    if (tk.kind === "Ident" && (tk.slice === "return" || tk.slice === "throw" || tk.slice === "function" || tk.slice === "const" || tk.slice === "let" || tk.slice === "var")) return false;
+  }
+  return false;
 }

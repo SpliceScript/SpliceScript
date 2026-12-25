@@ -278,6 +278,7 @@ export function createComptimeSandbox({ captures, mods, callSiteSpan, trace, war
   };
 
   for (const name of FORBIDDEN_GLOBALS) {
+    if (Object.prototype.hasOwnProperty.call(captures, name)) continue;
     Object.defineProperty(scope, name, {
       get() {
         throw new SpsError("E301", `disallowed I/O or nondeterministic global '${name}' in comptime`, callSiteSpan, trace);

@@ -1,4 +1,4 @@
-# SpliceScript (`sps`) CLI v0.1
+# SpliceScript (`sps`) CLI v1.0.1
 
 Zero-dependency lexically-scoped macro compiler that lowers `.sps` to erasable `.ts` (+ Source Map v3) and runs on **Termux (Android)**, Linux, macOS, and Windows.
 

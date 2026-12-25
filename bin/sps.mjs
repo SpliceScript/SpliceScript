@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { SpsError, compileFile, compileSource, emitRunnableJs, formatDiagnostic } from "../src/index.mjs";
 
-const VERSION = "1.0.0-122526";
+const VERSION = "1.0.1-122526-1118AM";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 

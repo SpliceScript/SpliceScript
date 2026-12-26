@@ -481,7 +481,7 @@ function stripParamTypes(inner) {
 }
 
 function skipTypeAnnotation(tokens, start, extraStops = []) {
-  const stops = new Set([";", ",", "=", ")", "]", "}", "=>", ...extraStops]);
+  const stops = new Set([";", ",", "=", ")", "]", "}", ...extraStops]);
   let angle = 0;
   let j = start;
   while (j < tokens.length) {

@@ -6,25 +6,30 @@ import { SpsError, formatDiagnostic } from "./errors.mjs";
 import { CompilerState, expandModule } from "./expander.mjs";
 import { lowerToTypeScript, stripErasableTypes } from "./lower.mjs";
 
-export { SpsError, formatDiagnostic, stripErasableTypes };
+export { CompilerState, SpsError, formatDiagnostic, lowerToTypeScript, stripErasableTypes };
 
 /**
  * Compile an in-memory `.sps` source string to TypeScript + Source Map v3 + optional runnable JS.
  */
 export function compileSource(source, filePath = "<input>.sps", opts = {}) {
   const state = opts.state ?? new CompilerState(opts);
-  const mod = expandModule(source, filePath, state);
-  const lowered = lowerToTypeScript(mod, {
-    outFile: opts.outFile ?? filePath.replace(/\.sps$/i, ".ts"),
-    erasable: opts.erasable ?? mod.config.erasable,
-    emitDts: opts.emitDts ?? false,
-  });
-  return {
-    ...lowered,
-    module: mod,
-    warnings: state.warnings,
-    files: state.files,
-  };
+  try {
+    const mod = expandModule(source, filePath, state);
+    const lowered = lowerToTypeScript(mod, {
+      outFile: opts.outFile ?? filePath.replace(/\.sps$/i, ".ts"),
+      erasable: opts.erasable ?? mod.config.erasable,
+      emitDts: opts.emitDts ?? false,
+    });
+    return {
+      ...lowered,
+      module: mod,
+      warnings: state.warnings,
+      files: state.files,
+    };
+  } catch (err) {
+    if (err instanceof SpsError && !err.files) err.files = state.files;
+    throw err;
+  }
 }
 
 /**

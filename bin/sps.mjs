@@ -6,9 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { SpsError, compileFile, compileSource, emitRunnableJs, formatDiagnostic } from "../src/index.mjs";
+import { CompilerState, SpsError, compileFile, compileSource, emitRunnableJs, formatDiagnostic, lowerToTypeScript } from "../src/index.mjs";
 
-const VERSION = "1.0.1-122526-1118AM";
+const VERSION = "1.0.2-122626-0216PM";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -20,6 +20,7 @@ function loadConfig(cwd) {
     maxDepth: 64,
     comptimeTimeoutMs: 100,
     emitDts: false,
+    emitJs: false,
     runtime: "node",
     tsconfig: "./tsconfig.json",
   };
@@ -38,6 +39,7 @@ function parseArgs(argv) {
     verbose: false,
     erasable: undefined,
     emitDts: false,
+    emitJs: false,
     outDir: undefined,
     map: true,
   };
@@ -48,6 +50,7 @@ function parseArgs(argv) {
     else if (a === "--no-erasable") flags.erasable = false;
     else if (a === "--erasable") flags.erasable = true;
     else if (a === "--emit-dts") flags.emitDts = true;
+    else if (a === "--emit-js") flags.emitJs = true;
     else if (a === "--no-map") flags.map = false;
     else if (a === "--out" && argv[i + 1]) {
       flags.outDir = argv[++i];
@@ -78,6 +81,7 @@ Usage:
 Options:
   --out <dir>                     Output directory for build (default: ./dist)
   --emit-dts                      Emit sibling .d.ts from hoisted declare blocks
+  --emit-js                       Also emit runnable .mjs files during build
   --no-erasable                   Allow non-erasable TS (enum, param props, namespaces)
   --no-map                        Skip writing .ts.map files
   --verbose                       Show full macro expansion trace on errors
@@ -110,40 +114,162 @@ function printWarnings(warnings, files) {
   }
 }
 
+function nextSigIdx(tokens, start) {
+  for (let i = start; i < tokens.length; i++) {
+    if (tokens[i].kind !== "Newline" && tokens[i].kind !== "Eof") return i;
+  }
+  return -1;
+}
+
+function decodeSpecToken(slice) {
+  if (slice.startsWith("\"")) {
+    try { return JSON.parse(slice); } catch { return null; }
+  }
+  if (slice.startsWith("'")) return slice.slice(1, -1);
+  return null;
+}
+
+function rewriteImportTokens(tokens, mapper) {
+  const out = tokens.map((t) => ({ ...t }));
+  for (let i = 0; i < out.length; i++) {
+    const t = out[i];
+    if (t.kind !== "Ident" || (t.slice !== "import" && t.slice !== "export")) continue;
+    const n1 = nextSigIdx(out, i + 1);
+    if (n1 < 0) continue;
+
+    if (out[n1].kind === "Ident" && out[n1].slice === "type") {
+      const n2 = nextSigIdx(out, n1 + 1);
+      if (n2 >= 0 && (out[n2].kind === "Ident" || out[n2].delim === "{" || out[n2].slice === "*")) continue;
+    }
+
+    if (t.slice === "import" && out[n1].kind === "String") {
+      const spec = decodeSpecToken(out[n1].slice);
+      const nextSpec = spec ? mapper(spec) : null;
+      if (nextSpec !== null) out[n1] = { ...out[n1], slice: JSON.stringify(nextSpec) };
+      i = n1;
+      continue;
+    }
+
+    if (t.slice === "export" && out[n1].kind === "Ident" && out[n1].slice !== "from") continue;
+
+    for (let j = n1; j < out.length; j++) {
+      const jt = out[j];
+      if (jt.kind === "Newline") continue;
+      if (jt.kind === "Punct" && (jt.slice === ";" || jt.slice === "=")) break;
+      if (jt.kind === "Ident" && jt.slice === "from") {
+        const sIdx = nextSigIdx(out, j + 1);
+        if (sIdx >= 0 && out[sIdx].kind === "String") {
+          const spec = decodeSpecToken(out[sIdx].slice);
+          const nextSpec = spec ? mapper(spec) : null;
+          if (nextSpec !== null) out[sIdx] = { ...out[sIdx], slice: JSON.stringify(nextSpec) };
+          i = sIdx;
+        }
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+function resolveLocalImport(spec, fromFile) {
+  if (!spec.startsWith("./") && !spec.startsWith("../")) return null;
+  const base = path.resolve(path.dirname(fromFile), spec);
+  if (base.endsWith(".sps") && fs.existsSync(base)) return { absPath: base, isSps: true };
+  if (/\.(mjs|js|ts)$/i.test(base)) {
+    const spsSibling = base.replace(/\.(mjs|js|ts)$/i, ".sps");
+    if (fs.existsSync(spsSibling)) return { absPath: spsSibling, isSps: true };
+    if (fs.existsSync(base)) return { absPath: base, isSps: false };
+    return null;
+  }
+  if (fs.existsSync(base + ".sps")) return { absPath: base + ".sps", isSps: true };
+  if (fs.existsSync(base) && fs.statSync(base).isFile()) return { absPath: base, isSps: false };
+  return null;
+}
+
+function rewriteSpecExt(spec, targetExt) {
+  if (/\.(sps|mjs|js|ts)$/i.test(spec)) return spec.replace(/\.(sps|mjs|js|ts)$/i, targetExt);
+  return spec + targetExt;
+}
+
+function commonDir(filePaths) {
+  if (filePaths.length === 0) return process.cwd();
+  let common = path.dirname(path.resolve(filePaths[0]));
+  for (let i = 1; i < filePaths.length; i++) {
+    const dir = path.dirname(path.resolve(filePaths[i]));
+    while (dir !== common) {
+      const sep = common.endsWith(path.sep) ? "" : path.sep;
+      if (dir.startsWith(common + sep)) break;
+      const parent = path.dirname(common);
+      if (parent === common) return common;
+      common = parent;
+    }
+  }
+  return common;
+}
+
+function compileRuntimeGraph(entryPath, state, targetExt) {
+  const entryAbs = path.resolve(entryPath);
+  const compiled = new Map();
+  const staticCopies = new Map();
+  const queue = [entryAbs];
+
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    if (compiled.has(cur)) continue;
+    const res = compileFile(cur, { state, emitDts: false });
+    const rewrittenTokens = rewriteImportTokens(res.module.tokens, (spec) => {
+      const resolved = resolveLocalImport(spec, cur);
+      if (!resolved) return null;
+      if (resolved.isSps) {
+        if (!compiled.has(resolved.absPath)) queue.push(resolved.absPath);
+        return rewriteSpecExt(spec, targetExt);
+      }
+      staticCopies.set(resolved.absPath, resolved.absPath);
+      return spec;
+    });
+    compiled.set(cur, { ...res, module: { ...res.module, tokens: rewrittenTokens } });
+  }
+  return { entryAbs, compiled, staticCopies };
+}
+
 function runCommand(filePath, config, flags) {
-  const res = compileFile(filePath, {
+  const runtime = config.runtime || "node";
+  const targetExt = runtime === "bun" || runtime === "deno" ? ".ts" : ".mjs";
+  const state = new CompilerState({
     maxDepth: config.maxDepth,
     erasable: flags.erasable ?? config.erasable,
     comptimeTimeoutMs: config.comptimeTimeoutMs,
   });
-  printWarnings(res.warnings, res.files);
+
+  const { entryAbs, compiled, staticCopies } = compileRuntimeGraph(filePath, state, targetExt);
+  printWarnings(state.warnings, state.files);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sps-run-"));
   try {
-    const baseName = path.basename(filePath, ".sps");
-    const runtime = config.runtime || "node";
-    let execPath;
-    let execArgs;
-
-    if (runtime === "bun" || runtime === "deno") {
-      execPath = path.join(tmpDir, `${baseName}.ts`);
-      fs.writeFileSync(execPath, res.code, "utf8");
-      execArgs = runtime === "deno" ? ["run", execPath] : ["run", execPath];
-    } else {
-      // Write clean erasable JS via built-in stripper so `sps run` works on any Node >= 18 (incl. Termux)
-      const jsCode = emitRunnableJs(res);
-      execPath = path.join(tmpDir, `${baseName}.mjs`);
-      fs.writeFileSync(execPath, jsCode, "utf8");
-      execArgs = [execPath];
+    const rootDir = commonDir([...compiled.keys(), ...staticCopies.keys()]);
+    for (const [abs, res] of compiled) {
+      const rel = path.relative(rootDir, abs).replace(/\.sps$/i, targetExt);
+      const outPath = path.join(tmpDir, rel);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      const code = targetExt === ".ts"
+        ? lowerToTypeScript(res.module, { outFile: path.basename(outPath), erasable: false }).code
+        : emitRunnableJs(res);
+      fs.writeFileSync(outPath, code, "utf8");
+    }
+    for (const abs of staticCopies.values()) {
+      const rel = path.relative(rootDir, abs);
+      const outPath = path.join(tmpDir, rel);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.copyFileSync(abs, outPath);
     }
 
+    const entryOut = path.join(tmpDir, path.relative(rootDir, entryAbs).replace(/\.sps$/i, targetExt));
+    const execArgs = runtime === "bun" || runtime === "deno" ? ["run", entryOut] : [entryOut];
     const child = spawnSync(runtime === "node" ? process.execPath : runtime, execArgs, {
       stdio: "inherit",
       cwd: process.cwd(),
     });
-    if (child.error) {
-      throw child.error;
-    }
+    if (child.error) throw child.error;
     process.exit(child.status ?? 0);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -187,6 +313,15 @@ function buildCommand(target, config, flags) {
     if ((flags.emitDts || config.emitDts) && res.dts) {
       fs.writeFileSync(outTs.replace(/\.ts$/, ".d.ts"), res.dts, "utf8");
     }
+    if (flags.emitJs || config.emitJs) {
+      const rewrittenTokens = rewriteImportTokens(res.module.tokens, (spec) => {
+        const resolved = resolveLocalImport(spec, file);
+        if (!resolved || !resolved.isSps) return null;
+        return rewriteSpecExt(spec, ".mjs");
+      });
+      const jsCode = emitRunnableJs({ ...res, module: { ...res.module, tokens: rewrittenTokens } });
+      fs.writeFileSync(outTs.replace(/\.ts$/, ".mjs"), jsCode, "utf8");
+    }
     console.log(`built ${path.relative(process.cwd(), outTs)}`);
   }
 }
@@ -194,19 +329,30 @@ function buildCommand(target, config, flags) {
 function checkCommand(target, config, flags) {
   const files = collectSpsFiles(target);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sps-check-"));
+  const rootDir = commonDir(files);
+  const state = new CompilerState({
+    maxDepth: config.maxDepth,
+    erasable: flags.erasable ?? config.erasable,
+    comptimeTimeoutMs: config.comptimeTimeoutMs,
+  });
   try {
     const emitted = [];
     for (const file of files) {
-      const res = compileFile(file, {
-        maxDepth: config.maxDepth,
-        erasable: flags.erasable ?? config.erasable,
-        comptimeTimeoutMs: config.comptimeTimeoutMs,
-      });
-      printWarnings(res.warnings, res.files);
-      const outTs = path.join(tmpDir, path.basename(file, ".sps") + ".ts");
-      fs.writeFileSync(outTs, res.code, "utf8");
+      const res = compileFile(file, { state });
+      const rel = path.relative(rootDir, file).replace(/\.sps$/i, ".ts");
+      const outTs = path.join(tmpDir, rel);
+      fs.mkdirSync(path.dirname(outTs), { recursive: true });
+      const patched = rewriteImportTokens(res.module.tokens, (spec) =>
+        spec.endsWith(".sps") ? rewriteSpecExt(spec, ".js") : null
+      );
+      const tsCode = lowerToTypeScript({ ...res.module, tokens: patched }, {
+        outFile: path.basename(outTs),
+        erasable: false,
+      }).code;
+      fs.writeFileSync(outTs, tsCode, "utf8");
       emitted.push(outTs);
     }
+    printWarnings(state.warnings, state.files);
     // Run tsc --noEmit if available on PATH
     const tscCheck = spawnSync("tsc", ["--noEmit", "--target", "ES2022", "--module", "ESNext", "--moduleResolution", "bundler", "--skipLibCheck", ...emitted], {
       stdio: "inherit",
@@ -337,8 +483,8 @@ function main() {
     }
   } catch (err) {
     if (err instanceof SpsError) {
-      const files = new Map();
-      if (err.span?.fileId !== undefined && target && fs.existsSync(target) && fs.statSync(target).isFile()) {
+      const files = err.files ?? new Map();
+      if (files.size === 0 && err.span?.fileId !== undefined && target && fs.existsSync(target) && fs.statSync(target).isFile()) {
         files.set(err.span.fileId, { file: target, source: fs.readFileSync(target, "utf8") });
       }
       console.error(formatDiagnostic(err, files, { verbose: flags.verbose }));

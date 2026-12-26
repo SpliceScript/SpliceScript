@@ -969,16 +969,35 @@ function parseImportItems(tokens, span) {
     i = skipNewlines(tokens, i);
     if (i >= tokens.length) break;
     const imp = tokens[i];
-    if (imp.kind !== "Ident") {
-      throw new SpsError("E101", "expected macro identifier in import/export list", imp.span ?? span);
+    let imported;
+    if (imp.kind === "Ident") {
+      imported = imp.slice;
+      i++;
+    } else if (imp.kind === "Punct" && imp.slice !== ",") {
+      let op = imp.slice;
+      let lastEnd = imp.span?.end;
+      i++;
+      while (
+        i < tokens.length &&
+        tokens[i].kind === "Punct" &&
+        tokens[i].slice !== "," &&
+        (!tokens[i].leadingTrivia || tokens[i].leadingTrivia.length === 0) &&
+        (lastEnd === undefined || tokens[i].span?.start === lastEnd)
+      ) {
+        op += tokens[i].slice;
+        lastEnd = tokens[i].span?.end;
+        i++;
+      }
+      imported = op;
+    } else {
+      throw new SpsError("E101", "expected macro identifier or operator in import/export list", imp.span ?? span);
     }
-    let local = imp.slice;
-    i++;
+    let local = imported;
     if (tokens[i]?.kind === "Ident" && tokens[i].slice === "as" && tokens[i + 1]?.kind === "Ident") {
       local = tokens[i + 1].slice;
       i += 2;
     }
-    items.push({ imported: imp.slice, local });
+    items.push({ imported, local });
     i = skipNewlines(tokens, i);
     if (tokens[i]?.slice === ",") i++;
   }

@@ -240,6 +240,67 @@ export function stripErasableTypes(tokens) {
       }
     }
 
+    // Handle `import type` and `import`/`export` specifier braces directly so the `as`
+    // assertion branch never eats runtime aliases like `import { foo as bar }`.
+    if (t.kind === "Ident" && (t.slice === "import" || t.slice === "export") && isStmtStart(out)) {
+      const n1 = tokens[i + 1];
+      const isImportType =
+        t.slice === "import" &&
+        n1?.kind === "Ident" &&
+        n1.slice === "type" &&
+        (tokens[i + 2]?.kind === "Ident" || tokens[i + 2]?.delim === "{" || tokens[i + 2]?.slice === "*");
+      if (isImportType) {
+        let j = i + 2;
+        while (j < tokens.length && tokens[j].kind !== "Eof") {
+          if (tokens[j].slice === ";") { j++; break; }
+          if (tokens[j].kind === "Newline") break;
+          j++;
+        }
+        preserveNewlines(tokens.slice(i, j), out);
+        i = j;
+        continue;
+      }
+
+      let braceIdx = -1;
+      if (n1?.kind === "Group" && n1.delim === "{") {
+        braceIdx = i + 1;
+      } else if (
+        t.slice === "import" &&
+        n1?.kind === "Ident" &&
+        tokens[i + 2]?.slice === "," &&
+        tokens[i + 3]?.kind === "Group" &&
+        tokens[i + 3].delim === "{"
+      ) {
+        braceIdx = i + 3;
+      }
+
+      if (braceIdx >= 0) {
+        const res = stripImportExportSpecifiers(tokens[braceIdx].inner ?? []);
+        const hasDefault = braceIdx === i + 3;
+        if (res.keptCount === 0 && !hasDefault) {
+          let j = braceIdx + 1;
+          while (j < tokens.length && tokens[j].kind !== "Eof") {
+            if (tokens[j].slice === ";") { j++; break; }
+            if (tokens[j].kind === "Newline") break;
+            j++;
+          }
+          preserveNewlines(tokens.slice(i, j), out);
+          i = j;
+          continue;
+        }
+        if (res.keptCount === 0 && hasDefault) {
+          for (let k = i; k < braceIdx - 1; k++) out.push(tokens[k]);
+          preserveNewlines([tokens[braceIdx]], out);
+          i = braceIdx + 1;
+          continue;
+        }
+        for (let k = i; k < braceIdx; k++) out.push(tokens[k]);
+        out.push({ ...tokens[braceIdx], inner: res.tokens });
+        i = braceIdx + 1;
+        continue;
+      }
+    }
+
     // Strip `type Foo<T> = ...;`
     const isExportType = t.kind === "Ident" && t.slice === "export" && tokens[i + 1]?.kind === "Ident" && tokens[i + 1].slice === "type" && (tokens[i + 2]?.kind === "Ident" || tokens[i + 2]?.delim === "{" || tokens[i + 2]?.slice === "*") && isStmtStart(out);
     const isPlainType = t.kind === "Ident" && t.slice === "type" && tokens[i + 1]?.kind === "Ident" && isStmtStart(out) && isTypeAliasStart(tokens, i + 2);
@@ -286,7 +347,7 @@ export function stripErasableTypes(tokens) {
 
     // Strip function/arrow return type `: Promise<Record<string, Array<number>>>` right after `)` before `{` or `=>`
     if (t.kind === "Group" && t.delim === "(") {
-      const isCallOrFn = isLikelyParamList(tokens, i);
+      const isCallOrFn = isLikelyParamList(tokens, i, out);
       out.push({ ...t, inner: isCallOrFn ? stripParamTypes(t.inner ?? []) : stripErasableTypes(t.inner ?? []) });
       i++;
       const afterIdx = skipNewlinesIdx(tokens, i);
@@ -329,14 +390,59 @@ export function stripErasableTypes(tokens) {
   return out;
 }
 
-function isLikelyParamList(tokens, idx) {
+const NON_PARAM_PARENS = new Set(["if", "while", "for", "switch", "with"]);
+
+function isLikelyParamList(tokens, idx, out) {
   const prev = tokens[idx - 1];
   if (prev?.kind === "Ident" && prev.slice === "case") return false;
+  if (prev?.kind === "Ident" && NON_PARAM_PARENS.has(prev.slice)) return false;
   if (prev?.kind === "Ident" && prev.slice === "function") return true;
   const after = skipNewlinesIdx(tokens, idx + 1);
-  if (tokens[after]?.slice === "=>" || tokens[after]?.slice === ":") return true;
+  if (tokens[after]?.slice === "=>") return true;
+  if (tokens[after]?.slice === ":") return !hasPrecedingTernaryQuestion(out);
   if (tokens[after]?.kind === "Group" && tokens[after].delim === "{") return true;
   return false;
+}
+
+function stripImportExportSpecifiers(inner) {
+  const items = [];
+  let cur = [];
+  for (const tok of inner) {
+    if (tok.kind === "Punct" && tok.slice === ",") {
+      items.push(cur);
+      cur = [];
+    } else {
+      cur.push(tok);
+    }
+  }
+  if (cur.length > 0) items.push(cur);
+
+  const kept = [];
+  const droppedNewlines = [];
+  for (const item of items) {
+    const sig = item.filter((x) => x.kind !== "Newline" && x.kind !== "Eof");
+    if (sig.length === 0) {
+      preserveNewlines(item, droppedNewlines);
+      continue;
+    }
+    const isTypeOnly =
+      sig[0].kind === "Ident" &&
+      sig[0].slice === "type" &&
+      sig[1]?.kind === "Ident" &&
+      sig[1].slice !== "as";
+    if (isTypeOnly) {
+      preserveNewlines(item, droppedNewlines);
+      continue;
+    }
+    kept.push(item);
+  }
+
+  const out = [...droppedNewlines];
+  kept.forEach((item, idx) => {
+    if (idx > 0) out.push({ kind: "Punct", slice: ",", marks: new Set(), leadingTrivia: [] });
+    out.push(...item);
+  });
+  return { tokens: out, keptCount: kept.length };
 }
 
 function stripParamTypes(inner) {
